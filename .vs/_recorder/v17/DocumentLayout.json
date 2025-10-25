@@ -1,0 +1,75 @@
+{
+  "Version": 1,
+  "WorkspaceRootPath": "D:\\english\\_recorder\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{860CB164-67FD-45D1-88D9-7D9CE11085D0}|_recorder\\_recorder.vcxproj|D:\\english\\_recorder\\_recorder\\recorder.cpp||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}",
+      "RelativeMoniker": "D:0:0:{860CB164-67FD-45D1-88D9-7D9CE11085D0}|_recorder\\_recorder.vcxproj|solutionrelative:_recorder\\recorder.cpp||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{860CB164-67FD-45D1-88D9-7D9CE11085D0}|_recorder\\_recorder.vcxproj|D:\\english\\_recorder\\_recorder\\video.h||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}",
+      "RelativeMoniker": "D:0:0:{860CB164-67FD-45D1-88D9-7D9CE11085D0}|_recorder\\_recorder.vcxproj|solutionrelative:_recorder\\video.h||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}"
+    },
+    {
+      "AbsoluteMoniker": "D:0:0:{860CB164-67FD-45D1-88D9-7D9CE11085D0}|_recorder\\_recorder.vcxproj|D:\\english\\_recorder\\_recorder\\mian.cpp||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}",
+      "RelativeMoniker": "D:0:0:{860CB164-67FD-45D1-88D9-7D9CE11085D0}|_recorder\\_recorder.vcxproj|solutionrelative:_recorder\\mian.cpp||{D0E1A5C6-B359-4E41-9B60-3365922C2A22}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 200,
+          "SelectedChildIndex": 2,
+          "Children": [
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{3ae79031-e1bc-11d0-8f78-00a0c9110057}"
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 1,
+              "Title": "video.h",
+              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\video.h",
+              "RelativeDocumentMoniker": "_recorder\\video.h",
+              "ToolTip": "D:\\english\\_recorder\\_recorder\\video.h",
+              "RelativeToolTip": "_recorder\\video.h",
+              "ViewState": "AQIAAB0AAAAAAAAAAAAAAFwAAAAeAAAA",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000680|",
+              "WhenOpened": "2025-10-18T15:16:28.403Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "recorder.cpp",
+              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
+              "RelativeDocumentMoniker": "_recorder\\recorder.cpp",
+              "ToolTip": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
+              "RelativeToolTip": "_recorder\\recorder.cpp",
+              "ViewState": "AQIAAFcAAAAAAAAAAAAAAI4AAAA5AAAA",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
+              "WhenOpened": "2025-10-18T15:16:03.334Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 2,
+              "Title": "mian.cpp",
+              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\mian.cpp",
+              "RelativeDocumentMoniker": "_recorder\\mian.cpp",
+              "ToolTip": "D:\\english\\_recorder\\_recorder\\mian.cpp",
+              "RelativeToolTip": "_recorder\\mian.cpp",
+              "ViewState": "AQIAAAAAAAAAAAAAAAAAACsAAAAnAAAA",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
+              "WhenOpened": "2025-10-18T15:15:39.318Z",
+              "EditorCaption": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
