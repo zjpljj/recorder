@@ -6,6 +6,17 @@
 #include <atomic>
 #include <condition_variable>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
+
 extern "C"
 {
 #include <libavcodec/avcodec.h>
@@ -66,17 +77,20 @@ private:
 class Recorder
 {
 public:
-	Recorder(std::string& _outpath, std::string& _device_name,
+	Recorder(std::string& _server_ip, int _server_port, std::string& _device_name,
 		int _width, int _height, int _fps, int _max_duration_sec = 0);
 	int start();
 	~Recorder();
 	int init_encoder();
 	void init_input();
+	void init_udp_socket();
 	void CaptureLoop();
 	void EncodeLoop();
 	void Stop();
 	void WaitForCompletion();
 	void Clean_up();
+	void send_h264_data(uint8_t* data, int size);
+	void send_rtp_packet(uint8_t* payload, int payload_size, bool marker);
 
 private:
 	int width = 1280;
@@ -85,16 +99,25 @@ private:
 	int input_index = -1;
 	int index = -1;
 	int max_duration_sec = 0;
-	std::string outpath;
+	std::string server_ip;
+	int server_port;
 	std::string device_name;
 	std::atomic<bool> is_running = false;
 	std::atomic<bool> is_cleaned = false;
+	
+	// UDP socket for streaming
+#ifdef _WIN32
+	SOCKET udp_socket = INVALID_SOCKET;
+#else
+	int udp_socket = -1;
+#endif
+	struct sockaddr_in server_addr;
+	uint32_t current_timestamp = 0;
+	std::chrono::steady_clock::time_point encode_start_time;
 
 	AVFormatContext* fmtctx_input = nullptr;
-	AVFormatContext* avformatCtx = nullptr;
 	AVCodecContext* codecCtx = nullptr;
 	AVCodecContext* dec_ctx = nullptr;
-	AVStream* video_stream = nullptr;
 
 	SwsContext* swsctx = nullptr;
 	FrameQueue frame_queue;
