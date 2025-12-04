@@ -387,7 +387,7 @@ void Recorder::send_rtp_packet(uint8_t* payload, int payload_size, bool marker)
 			std::cout << "[RTP] Marker位: " << (marker ? "1 (帧结束)" : "0 (帧未结束)") << std::endl;
 			std::cout << "[RTP] 载荷类型: " << (rtp_header->mpt & 0x7F) << " (96=H.264动态类型)" << std::endl;
 			std::cout << "[RTP] 序列号: " << seq_num << " (每包+1，用于检测丢包)" << std::endl;
-			std::cout << "[RTP] 时间戳: " << current_timestamp << " (90kHz时钟，每帧+" << (90000/fps) << ")" << std::endl;
+			std::cout << "[RTP] 时间戳: " << current_timestamp << " (90kHz时钟，基于实际时间)" << std::endl;
 			std::cout << "[RTP] SSRC: 0x" << std::hex << ssrc << std::dec << " (同步源标识)" << std::endl;
 			std::cout << "[RTP] 扩展头Profile: 0xFFFF (自定义)" << std::endl;
 			std::cout << "[RTP] 扩展头数据: 发送时间=" << send_time_ms << " ms" << std::endl;
@@ -697,16 +697,14 @@ void Recorder::EncodeLoop()
 	int64_t idr_count = 0;  // IDR帧计数
 	auto last_report = std::chrono::steady_clock::now();
 	
-	// 记录编码开始时间（用于统计，不用于时间戳计算）
+	// 记录编码开始时间（用于RTP时间戳计算）
 	encode_start_time = std::chrono::steady_clock::now();
+	auto timestamp_start = std::chrono::steady_clock::now();
 	
-	// RTP时间戳：基于帧数而不是实际时间（确保时间戳间隔固定）
-	// 每帧时间戳增量 = 90000 / fps（90kHz时钟）
-	uint32_t timestamp_increment = 90000 / fps;
-	uint32_t frame_timestamp = 0;  // 基于帧数的时间戳
-	
+	// RTP时间戳：基于实际时间（90kHz时钟）
+	// 这样时间戳能准确反映实际帧间隔，避免播放器因时间戳与实际不符而卡顿
 	std::cout << "[编码线程] 开始编码并推流..." << std::endl;
-	std::cout << "[编码线程] 帧率: " << fps << " fps, 时间戳增量: " << timestamp_increment << std::endl;
+	std::cout << "[编码线程] 目标帧率: " << fps << " fps, 时间戳基于实际时间(90kHz)" << std::endl;
 
 	while (is_running.load() || frame_queue.size() > 0)
 	{
@@ -714,10 +712,11 @@ void Recorder::EncodeLoop()
 		AVFrame* frame = frame_queue.pop(100);
 		if (!frame) continue;
 
-		// 更新RTP时间戳：基于帧数（固定间隔，符合RTP标准）
-		// 这样ffplay可以正确估计帧率，避免"not enough frames to estimate rate"错误
-		current_timestamp = frame_timestamp;
-		frame_timestamp += timestamp_increment;  // 每帧固定增量
+		// 更新RTP时间戳：基于实际时间（90kHz时钟）
+		// elapsed_ms * 90 = elapsed_ms * 90000 / 1000
+		auto now = std::chrono::steady_clock::now();
+		auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - timestamp_start).count();
+		current_timestamp = (uint32_t)(elapsed_ms * 90);  // 90kHz 时钟
 		
 		// 设置帧类型提示（主要对软件编码器有效，AMF 通过编码器参数控制）
 		int gop_size = codecCtx->gop_size > 0 ? codecCtx->gop_size : 10;
@@ -757,7 +756,7 @@ void Recorder::EncodeLoop()
 		av_frame_free(&frame);
 		
 		// 每5秒报告一次
-		auto now = std::chrono::steady_clock::now();
+		now = std::chrono::steady_clock::now();
 		if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report).count() >= 5)
 		{
 			double mbytes = bytes_sent / (1024.0 * 1024.0);
