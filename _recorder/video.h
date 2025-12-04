@@ -97,7 +97,6 @@ private:
 	int height = 720;
 	int fps = 15;
 	int input_index = -1;
-	int index = -1;
 	int max_duration_sec = 0;
 	std::string server_ip;
 	int server_port;
@@ -114,6 +113,8 @@ private:
 	struct sockaddr_in server_addr;
 	uint32_t current_timestamp = 0;
 	std::chrono::steady_clock::time_point encode_start_time;
+	
+	std::vector<uint8_t> mFuPayload;  // FU-A buffer
 
 	AVFormatContext* fmtctx_input = nullptr;
 	AVCodecContext* codecCtx = nullptr;

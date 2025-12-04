@@ -21,6 +21,9 @@ Recorder::Recorder(std::string& _server_ip, int _server_port, std::string& _devi
 		throw std::runtime_error("WSAStartup失败");
 	}
 #endif
+
+	// 预分配RTP负载缓冲区，避免运行时内存分配
+	mFuPayload.reserve(1500);  // MTU大小
 }
 
 Recorder::~Recorder()
@@ -106,7 +109,7 @@ int Recorder::init_encoder()
 	codecCtx->height = height;
 	codecCtx->time_base = { 1, fps };
 	codecCtx->framerate = { fps, 1 };
-	codecCtx->gop_size = fps * 2;  // 2秒一个GOP（可根据需要调整）
+	codecCtx->gop_size = 30;  // 30帧一个GOP（约3秒@10fps），减少IDR开销
 	codecCtx->max_b_frames = 0; // 禁用B帧减少延迟
 	codecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
 	codecCtx->flags |= AV_CODEC_FLAG_LOW_DELAY;
@@ -123,10 +126,12 @@ int Recorder::init_encoder()
 		if (strcmp(codec_name, "h264_amf") == 0) {
 			// AMD AMF 参数 - 优化实时流
 			av_dict_set(&codec_options, "usage", "lowlatency", 0);
-			av_dict_set(&codec_options, "quality", "balanced", 0);
-			av_dict_set(&codec_options, "rc", "cbr", 0); // 恒定比特率适合流媒体
+			av_dict_set(&codec_options, "quality", "speed", 0);
+			av_dict_set(&codec_options, "rc", "cbr", 0);
 			av_dict_set(&codec_options, "bitrate", "2M", 0);
-			av_dict_set(&codec_options, "header_insertion_mode", "idr", 0); // 在每个IDR帧前插入SPS/PPS
+			av_dict_set(&codec_options, "header_insertion_mode", "idr", 0);
+			av_dict_set(&codec_options, "forced_idr", "1", 0);  // 必须有这个才能产生IDR
+			std::cout << "[AMF编码器] GOP=" << codecCtx->gop_size << ", forced_idr=1" << std::endl;
 		}
 		else if (strcmp(codec_name, "h264_qsv") == 0) {
 			// Intel QSV 参数
@@ -210,10 +215,10 @@ void Recorder::init_input()
 	
 	av_dict_set(&options, "video_size", (std::to_string(width) + "x" + std::to_string(height)).c_str(), 0);
 	av_dict_set(&options, "framerate", std::to_string(fps).c_str(), 0);
-	// 不指定 pixel_format，让摄像头使用默认格式
-	// av_dict_set(&options, "pixel_format", "yuyv422", 0);
-	// 增大缓冲区防止丢帧
-	av_dict_set(&options, "rtbufsize", "134217728", 0); // 128MB
+	// 使用nv12格式（如果摄像头支持，处理更快）
+	av_dict_set(&options, "pixel_format", "nv12", 0);
+	// 适当的缓冲区大小（太大会增加延迟）
+	av_dict_set(&options, "rtbufsize", "16777216", 0); // 16MB
 	// 低延迟设置
 	av_dict_set(&options, "fflags", "nobuffer", 0);
 	av_dict_set(&options, "analyzeduration", "0", 0);
@@ -267,7 +272,7 @@ void Recorder::WaitForCompletion()
 	std::cout << "[清理] 所有线程已结束" << std::endl;
 }
 
-// RTP 头部结构
+// RTP 头部结构（带扩展头支持）
 struct RTPHeader {
 	uint8_t vpxcc;      // V(2), P(1), X(1), CC(4)
 	uint8_t mpt;        // M(1), PT(7)
@@ -276,29 +281,47 @@ struct RTPHeader {
 	uint32_t ssrc;      // 同步源标识符
 };
 
+// RTP扩展头（用于传递发送时间戳）
+struct RTPExtHeader {
+	uint16_t profile;   // 扩展头profile (0xBEDE = one-byte header)
+	uint16_t length;    // 扩展数据长度（4字节为单位）
+	uint32_t send_time_ms;  // 发送时间戳（毫秒）
+};
+
 void Recorder::send_rtp_packet(uint8_t* payload, int payload_size, bool marker)
 {
 	static uint16_t seq_num = 0;
 	static uint32_t ssrc = 0x12345678; // 固定SSRC
 	static int packet_count = 0;
 	static auto last_debug_time = std::chrono::steady_clock::now();
+	static auto start_time = std::chrono::steady_clock::now();  // 程序启动时间
+	
+	// 获取当前发送时间（相对于程序启动的毫秒数）
+	auto now = std::chrono::steady_clock::now();
+	uint32_t send_time_ms = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
 	
 	// 创建RTP包缓冲区
 	uint8_t rtp_packet[65536];
 	RTPHeader* rtp_header = (RTPHeader*)rtp_packet;
 	
-	// 填充RTP头部
-	rtp_header->vpxcc = 0x80;  // V=2, P=0, X=0, CC=0
+	// 填充RTP头部（启用扩展头 X=1）
+	rtp_header->vpxcc = 0x90;  // V=2, P=0, X=1, CC=0
 	rtp_header->mpt = (marker ? 0x80 : 0x00) | 96;  // M=marker, PT=96 (H.264)
 	rtp_header->seq = htons(seq_num);
 	rtp_header->timestamp = htonl(current_timestamp);
 	rtp_header->ssrc = htonl(ssrc);
 	
-	// 复制payload
-	memcpy(rtp_packet + 12, payload, payload_size);
+	// 填充RTP扩展头（紧跟在基本头后面）
+	RTPExtHeader* ext_header = (RTPExtHeader*)(rtp_packet + 12);
+	ext_header->profile = htons(0xFFFF);  // 自定义profile
+	ext_header->length = htons(1);        // 1个32位字（4字节）
+	ext_header->send_time_ms = htonl(send_time_ms);  // 发送时间戳
 	
-	// 发送RTP包
-	int total_size = 12 + payload_size;
+	// 复制payload（在扩展头之后）
+	memcpy(rtp_packet + 12 + 8, payload, payload_size);
+	
+	// 发送RTP包（12字节基本头 + 8字节扩展头 + payload）
+	int total_size = 12 + 8 + payload_size;
 	int sent = sendto(udp_socket, (const char*)rtp_packet, total_size, 0,
 		(struct sockaddr*)&server_addr, sizeof(server_addr));
 	
@@ -307,63 +330,70 @@ void Recorder::send_rtp_packet(uint8_t* payload, int payload_size, bool marker)
 	} else {
 		packet_count++;
 		
-		// 每2秒打印一次RTP包详细信息
+		// 每10秒打印一次RTP包详细信息（只打印FU-A大包，更有代表性）
 		auto now = std::chrono::steady_clock::now();
 		auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_debug_time).count();
 		
-		if (elapsed >= 2) {
-			// 解析payload类型（H.264 NAL单元类型）
-			uint8_t nal_type = 0;
-			std::string nal_desc = "Unknown";
+		// 解析payload类型（H.264 NAL单元类型）
+		uint8_t nal_type = 0;
+		std::string nal_desc = "Unknown";
+		
+		if (payload_size > 0) {
+			uint8_t first_byte = payload[0];
+			nal_type = first_byte & 0x1F;
 			
-			if (payload_size > 0) {
-				uint8_t first_byte = payload[0];
-				nal_type = first_byte & 0x1F;
-				
-				// 判断是否为FU-A分片
-				if (nal_type == 28) {
-					// FU-A分片
-					if (payload_size > 1) {
-						uint8_t fu_header = payload[1];
-						uint8_t actual_nal_type = fu_header & 0x1F;
-						bool is_start = (fu_header & 0x80) != 0;
-						bool is_end = (fu_header & 0x40) != 0;
-						
-						nal_desc = "FU-A分片 (NAL=" + std::to_string(actual_nal_type) + ")";
-						if (is_start) nal_desc += " [开始]";
-						if (is_end) nal_desc += " [结束]";
-						
-						// 识别实际NAL类型
-						switch (actual_nal_type) {
-							case 1: nal_desc += " - P帧"; break;
-							case 5: nal_desc += " - IDR关键帧"; break;
-							case 7: nal_desc += " - SPS"; break;
-							case 8: nal_desc += " - PPS"; break;
-						}
-					}
-				} else {
-					// 单个NAL单元
-					switch (nal_type) {
-						case 1: nal_desc = "P帧 (Slice)"; break;
-						case 5: nal_desc = "IDR关键帧"; break;
-						case 6: nal_desc = "SEI补充信息"; break;
-						case 7: nal_desc = "SPS (序列参数集)"; break;
-						case 8: nal_desc = "PPS (图像参数集)"; break;
-						case 9: nal_desc = "分隔符"; break;
-						default: nal_desc = "NAL类型 " + std::to_string(nal_type);
+			// 判断是否为FU-A分片
+			if (nal_type == 28) {
+				// FU-A分片
+				if (payload_size > 1) {
+					uint8_t fu_header = payload[1];
+					uint8_t actual_nal_type = fu_header & 0x1F;
+					bool is_start = (fu_header & 0x80) != 0;
+					bool is_end = (fu_header & 0x40) != 0;
+					
+					nal_desc = "FU-A分片 (NAL=" + std::to_string(actual_nal_type) + ")";
+					if (is_start) nal_desc += " [开始]";
+					if (is_end) nal_desc += " [结束]";
+					
+					// 识别实际NAL类型
+					switch (actual_nal_type) {
+						case 1: nal_desc += " - P帧"; break;
+						case 5: nal_desc += " - IDR关键帧"; break;
+						case 7: nal_desc += " - SPS"; break;
+						case 8: nal_desc += " - PPS"; break;
 					}
 				}
+			} else {
+				// 单个NAL单元
+				switch (nal_type) {
+					case 1: nal_desc = "P帧 (Slice)"; break;
+					case 5: nal_desc = "IDR关键帧"; break;
+					case 6: nal_desc = "SEI补充信息"; break;
+					case 7: nal_desc = "SPS (序列参数集)"; break;
+					case 8: nal_desc = "PPS (图像参数集)"; break;
+					case 9: nal_desc = "分隔符"; break;
+					default: nal_desc = "NAL类型 " + std::to_string(nal_type);
+				}
 			}
-			
+		}
+		
+		// 只在时间到了且是FU-A大包时打印（避免总是打印小包）
+		if (elapsed >= 10 && nal_type == 28) {
 			std::cout << "\n[RTP检测] ========================================" << std::endl;
-			std::cout << "[RTP] 协议版本: " << ((rtp_header->vpxcc >> 6) & 0x03) << std::endl;
-			std::cout << "[RTP] 序列号: " << seq_num << std::endl;
-			std::cout << "[RTP] 时间戳: " << current_timestamp << std::endl;
-			std::cout << "[RTP] SSRC: 0x" << std::hex << ssrc << std::dec << std::endl;
-			std::cout << "[RTP] Marker位: " << (marker ? "是" : "否") << " (帧结束标志)" << std::endl;
-			std::cout << "[RTP] 载荷类型: 96 (H.264)" << std::endl;
+			std::cout << "[RTP] 协议版本: " << ((rtp_header->vpxcc >> 6) & 0x03) << " (固定为2)" << std::endl;
+			std::cout << "[RTP] 填充位P: " << ((rtp_header->vpxcc >> 5) & 0x01) << " (0=无填充)" << std::endl;
+			std::cout << "[RTP] 扩展位X: " << ((rtp_header->vpxcc >> 4) & 0x01) << " (1=有扩展头)" << std::endl;
+			std::cout << "[RTP] CSRC计数: " << (rtp_header->vpxcc & 0x0F) << std::endl;
+			std::cout << "[RTP] Marker位: " << (marker ? "1 (帧结束)" : "0 (帧未结束)") << std::endl;
+			std::cout << "[RTP] 载荷类型: " << (rtp_header->mpt & 0x7F) << " (96=H.264动态类型)" << std::endl;
+			std::cout << "[RTP] 序列号: " << seq_num << " (每包+1，用于检测丢包)" << std::endl;
+			std::cout << "[RTP] 时间戳: " << current_timestamp << " (90kHz时钟，每帧+" << (90000/fps) << ")" << std::endl;
+			std::cout << "[RTP] SSRC: 0x" << std::hex << ssrc << std::dec << " (同步源标识)" << std::endl;
+			std::cout << "[RTP] 扩展头Profile: 0xFFFF (自定义)" << std::endl;
+			std::cout << "[RTP] 扩展头数据: 发送时间=" << send_time_ms << " ms" << std::endl;
+			std::cout << "[RTP] -----------------------------------------" << std::endl;
 			std::cout << "[RTP] 载荷大小: " << payload_size << " 字节" << std::endl;
-			std::cout << "[RTP] RTP总大小: " << total_size << " 字节 (头部12字节 + 载荷)" << std::endl;
+			std::cout << "[RTP] RTP总大小: " << total_size << " 字节 (基本头12 + 扩展头8 + 载荷" << payload_size << ")" << std::endl;
 			std::cout << "[RTP] H.264内容: " << nal_desc << std::endl;
 			std::cout << "[RTP] 已发送包数: " << packet_count << std::endl;
 			std::cout << "[RTP检测] ========================================\n" << std::endl;
@@ -411,25 +441,27 @@ void Recorder::send_h264_data(uint8_t* data, int size)
 				
 				bool last_fragment = (frag_offset + fragment_size >= nal_size);
 				
-				// 构造FU-A payload（使用动态分配避免VLA问题）
-				std::vector<uint8_t> fu_payload(MAX_RTP_PAYLOAD);
-				fu_payload[0] = fu_indicator;
-				fu_payload[1] = fu_header;
+				// 复用预分配的FU-A负载缓冲区
+				if (mFuPayload.size() < MAX_RTP_PAYLOAD) {
+					mFuPayload.resize(MAX_RTP_PAYLOAD);
+				}
+				mFuPayload[0] = fu_indicator;
+				mFuPayload[1] = fu_header;
 				
 				// 设置S和E位
 				if (first_fragment) {
-					fu_payload[1] |= 0x80; // S bit
+					mFuPayload[1] |= 0x80; // S bit
 					first_fragment = false;
 				}
 				if (last_fragment) {
-					fu_payload[1] |= 0x40; // E bit
+					mFuPayload[1] |= 0x40; // E bit
 				}
 				
 				// 复制数据
-				memcpy(fu_payload.data() + 2, nal_data + frag_offset, fragment_size);
+				memcpy(mFuPayload.data() + 2, nal_data + frag_offset, fragment_size);
 				
 				// 发送RTP包：只有最后一个分片设置marker位
-				send_rtp_packet(fu_payload.data(), fragment_size + 2, last_fragment);
+				send_rtp_packet(mFuPayload.data(), fragment_size + 2, last_fragment);
 				
 				frag_offset += fragment_size;
 			}
@@ -662,6 +694,7 @@ void Recorder::EncodeLoop()
 {
 	int64_t frame_count = 0;
 	int64_t bytes_sent = 0;
+	int64_t idr_count = 0;  // IDR帧计数
 	auto last_report = std::chrono::steady_clock::now();
 	
 	// 记录编码开始时间（用于统计，不用于时间戳计算）
@@ -686,11 +719,13 @@ void Recorder::EncodeLoop()
 		current_timestamp = frame_timestamp;
 		frame_timestamp += timestamp_increment;  // 每帧固定增量
 		
-		// 强制第一个帧为IDR帧（确保SPS/PPS被发送）
-		if (frame_count == 0) {
+		// 设置帧类型提示（主要对软件编码器有效，AMF 通过编码器参数控制）
+		int gop_size = codecCtx->gop_size > 0 ? codecCtx->gop_size : 10;
+		if (frame_count % gop_size == 0) {
 			frame->pict_type = AV_PICTURE_TYPE_I;
-			// 注意：key_frame 字段在新版 FFmpeg 中已弃用，设置 pict_type 即可
-			std::cout << "[编码线程] 强制第一个帧为IDR帧（应包含SPS/PPS）" << std::endl;
+			frame->flags |= AV_FRAME_FLAG_KEY;
+		} else {
+			frame->pict_type = AV_PICTURE_TYPE_NONE;
 		}
 		
 		// 编码帧
@@ -702,41 +737,13 @@ void Recorder::EncodeLoop()
 			// 接收所有可用的编码包
 			while (avcodec_receive_packet(codecCtx, out_pkt) >= 0)
 			{
-				// 检查是否包含SPS/PPS（NAL类型7或8）
-				bool has_sps_pps = false;
-				int pos = 0;
-				while (pos < out_pkt->size - 3) {
-					// 查找起始码
-					if (out_pkt->data[pos] == 0 && out_pkt->data[pos+1] == 0) {
-						int start_code_len = 0;
-						if (pos < out_pkt->size - 3 && out_pkt->data[pos+2] == 0 && out_pkt->data[pos+3] == 1) {
-							start_code_len = 4;
-						} else if (out_pkt->data[pos+2] == 1) {
-							start_code_len = 3;
-						}
-						
-						if (start_code_len > 0 && pos + start_code_len < out_pkt->size) {
-							uint8_t nal_type = out_pkt->data[pos + start_code_len] & 0x1F;
-							if (nal_type == 7 || nal_type == 8) {  // SPS or PPS
-								has_sps_pps = true;
-								break;
-							}
-						}
-					}
-					pos++;
-				}
-				
-				// 通过RTP发送H.264数据
+					// 通过RTP发送H.264数据
 				send_h264_data(out_pkt->data, out_pkt->size);
 				bytes_sent += out_pkt->size;
 				
 				// 检查是否为关键帧
 				if (out_pkt->flags & AV_PKT_FLAG_KEY) {
-					if (has_sps_pps) {
-						std::cout << "[编码线程] ✓ IDR关键帧已发送（包含SPS/PPS）" << std::endl;
-					} else {
-						std::cerr << "[编码线程] ⚠ IDR关键帧已发送，但未检测到SPS/PPS！" << std::endl;
-					}
+					idr_count++;
 				}
 				
 				av_packet_unref(out_pkt);
@@ -754,9 +761,9 @@ void Recorder::EncodeLoop()
 		if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report).count() >= 5)
 		{
 			double mbytes = bytes_sent / (1024.0 * 1024.0);
-			std::cout << "[编码] 已编码 " << frame_count << " 帧, 已发送 " 
-				      << std::fixed << std::setprecision(2) << mbytes << " MB, 队列大小: " 
-				      << frame_queue.size() << std::endl;
+			std::cout << "[编码] 已编码 " << frame_count << " 帧, IDR: " << idr_count 
+				      << ", 已发送 " << std::fixed << std::setprecision(2) << mbytes 
+				      << " MB, 队列: " << frame_queue.size() << std::endl;
 			last_report = now;
 		}
 	}
