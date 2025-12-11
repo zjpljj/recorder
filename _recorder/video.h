@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <iostream>
 #include <queue>
 #include <thread>
@@ -26,31 +26,41 @@ extern "C"
 #include <libavdevice/avdevice.h>
 }
 
+// 帧数据结构：包含帧和采集时间戳
+struct TimestampedFrame {
+	AVFrame* frame;
+	uint64_t capture_ntp;  // 采集时的NTP时间戳
+};
+
 // Frame buffer queue for passing frames between capture and encode threads
 class FrameQueue
 {
 public:
-	void push(AVFrame* frame) {
+	void push(AVFrame* frame, uint64_t capture_ntp = 0) {
 		std::lock_guard<std::mutex> lock(mtx);
 		// If queue is too long, drop the oldest frame
 		if (queue.size() >= max_size) {
-			AVFrame* old_frame = queue.front();
+			TimestampedFrame old = queue.front();
 			queue.pop();
-			av_frame_free(&old_frame);
+			av_frame_free(&old.frame);
 		}
-		queue.push(frame);
+		queue.push({frame, capture_ntp});
 		cv.notify_one();
 	}
 
-	AVFrame* pop(int timeout_ms = 100) {
+	TimestampedFrame pop_with_timestamp(int timeout_ms = 100) {
 		std::unique_lock<std::mutex> lock(mtx);
 		if (cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
 			[this] { return !queue.empty(); })) {
-			AVFrame* frame = queue.front();
+			TimestampedFrame tf = queue.front();
 			queue.pop();
-			return frame;
+			return tf;
 		}
-		return nullptr;
+		return {nullptr, 0};
+	}
+
+	AVFrame* pop(int timeout_ms = 100) {
+		return pop_with_timestamp(timeout_ms).frame;
 	}
 
 	size_t size() {
@@ -61,14 +71,14 @@ public:
 	void clear() {
 		std::lock_guard<std::mutex> lock(mtx);
 		while (!queue.empty()) {
-			AVFrame* frame = queue.front();
+			TimestampedFrame tf = queue.front();
 			queue.pop();
-			av_frame_free(&frame);
+			av_frame_free(&tf.frame);
 		}
 	}
 
 private:
-	std::queue<AVFrame*> queue;
+	std::queue<TimestampedFrame> queue;
 	std::mutex mtx;
 	std::condition_variable cv;
 	size_t max_size = 30; // Max buffer for 1 second of frames
@@ -115,6 +125,7 @@ private:
 	std::chrono::steady_clock::time_point encode_start_time;
 	
 	std::vector<uint8_t> mFuPayload;  // FU-A buffer
+	uint64_t current_capture_ntp = 0;  // 当前帧的采集NTP时间戳
 
 	AVFormatContext* fmtctx_input = nullptr;
 	AVCodecContext* codecCtx = nullptr;

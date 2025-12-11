@@ -3,6 +3,10 @@
 #include<iomanip>
 #include<vector>
 
+extern "C" {
+#include <libavutil/imgutils.h>  // for av_image_fill_arrays
+}
+
 Recorder::Recorder(std::string& _server_ip, int _server_port, std::string& _device_name,
 	int _width, int _height, int _fps, int _max_duration_sec)
 {
@@ -72,7 +76,7 @@ int Recorder::start()
 	
 	// 启动编码线程
 	encode_thread = new std::thread(&Recorder::EncodeLoop, this);
-
+	
 	return 0;
 }
 int Recorder::init_encoder()
@@ -161,14 +165,6 @@ int Recorder::init_encoder()
 	if (avcodec_open2(codecCtx, codec, &codec_options) < 0)
 		throw std::runtime_error("打开编码器失败...\n");
 	av_dict_free(&codec_options);
-	
-	// 尝试从编码器 extradata 中提取 SPS/PPS（如果可用）
-	// 注意：某些编码器（如 x264）可能只有在编码第一帧后才生成 extradata
-	if (codecCtx->extradata && codecCtx->extradata_size > 0) {
-		std::cout << "[编码器] 检测到 extradata，大小: " << codecCtx->extradata_size << " 字节" << std::endl;
-		// extradata 格式通常是 Annex-B 格式（带起始码的 SPS/PPS）
-		// 我们会在第一个 IDR 帧时发送，所以这里不需要单独发送
-	}
 	
 	// 初始化缩放器（将在采集线程中使用）
 	AVCodecParameters* pmts = fmtctx_input->streams[input_index]->codecpar;
@@ -272,7 +268,7 @@ void Recorder::WaitForCompletion()
 	std::cout << "[清理] 所有线程已结束" << std::endl;
 }
 
-// RTP 头部结构（带扩展头支持）
+// RTP 头部结构（标准12字节）
 struct RTPHeader {
 	uint8_t vpxcc;      // V(2), P(1), X(1), CC(4)
 	uint8_t mpt;        // M(1), PT(7)
@@ -281,47 +277,29 @@ struct RTPHeader {
 	uint32_t ssrc;      // 同步源标识符
 };
 
-// RTP扩展头（用于传递发送时间戳）
-struct RTPExtHeader {
-	uint16_t profile;   // 扩展头profile (0xBEDE = one-byte header)
-	uint16_t length;    // 扩展数据长度（4字节为单位）
-	uint32_t send_time_ms;  // 发送时间戳（毫秒）
-};
-
 void Recorder::send_rtp_packet(uint8_t* payload, int payload_size, bool marker)
 {
 	static uint16_t seq_num = 0;
 	static uint32_t ssrc = 0x12345678; // 固定SSRC
 	static int packet_count = 0;
 	static auto last_debug_time = std::chrono::steady_clock::now();
-	static auto start_time = std::chrono::steady_clock::now();  // 程序启动时间
-	
-	// 获取当前发送时间（相对于程序启动的毫秒数）
-	auto now = std::chrono::steady_clock::now();
-	uint32_t send_time_ms = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
 	
 	// 创建RTP包缓冲区
 	uint8_t rtp_packet[65536];
 	RTPHeader* rtp_header = (RTPHeader*)rtp_packet;
 	
-	// 填充RTP头部（启用扩展头 X=1）
-	rtp_header->vpxcc = 0x90;  // V=2, P=0, X=1, CC=0
+	// 填充RTP头部（标准格式，无扩展头 X=0）
+	rtp_header->vpxcc = 0x80;  // V=2, P=0, X=0, CC=0
 	rtp_header->mpt = (marker ? 0x80 : 0x00) | 96;  // M=marker, PT=96 (H.264)
 	rtp_header->seq = htons(seq_num);
 	rtp_header->timestamp = htonl(current_timestamp);
 	rtp_header->ssrc = htonl(ssrc);
 	
-	// 填充RTP扩展头（紧跟在基本头后面）
-	RTPExtHeader* ext_header = (RTPExtHeader*)(rtp_packet + 12);
-	ext_header->profile = htons(0xFFFF);  // 自定义profile
-	ext_header->length = htons(1);        // 1个32位字（4字节）
-	ext_header->send_time_ms = htonl(send_time_ms);  // 发送时间戳
+	// 复制H.264 payload
+	memcpy(rtp_packet + 12, payload, payload_size);
 	
-	// 复制payload（在扩展头之后）
-	memcpy(rtp_packet + 12 + 8, payload, payload_size);
-	
-	// 发送RTP包（12字节基本头 + 8字节扩展头 + payload）
-	int total_size = 12 + 8 + payload_size;
+	// 发送RTP包（12字节RTP头 + payload）
+	int total_size = 12 + payload_size;
 	int sent = sendto(udp_socket, (const char*)rtp_packet, total_size, 0,
 		(struct sockaddr*)&server_addr, sizeof(server_addr));
 	
@@ -382,18 +360,16 @@ void Recorder::send_rtp_packet(uint8_t* payload, int payload_size, bool marker)
 			std::cout << "\n[RTP检测] ========================================" << std::endl;
 			std::cout << "[RTP] 协议版本: " << ((rtp_header->vpxcc >> 6) & 0x03) << " (固定为2)" << std::endl;
 			std::cout << "[RTP] 填充位P: " << ((rtp_header->vpxcc >> 5) & 0x01) << " (0=无填充)" << std::endl;
-			std::cout << "[RTP] 扩展位X: " << ((rtp_header->vpxcc >> 4) & 0x01) << " (1=有扩展头)" << std::endl;
+			std::cout << "[RTP] 扩展位X: " << ((rtp_header->vpxcc >> 4) & 0x01) << " (0=无扩展头)" << std::endl;
 			std::cout << "[RTP] CSRC计数: " << (rtp_header->vpxcc & 0x0F) << std::endl;
 			std::cout << "[RTP] Marker位: " << (marker ? "1 (帧结束)" : "0 (帧未结束)") << std::endl;
 			std::cout << "[RTP] 载荷类型: " << (rtp_header->mpt & 0x7F) << " (96=H.264动态类型)" << std::endl;
 			std::cout << "[RTP] 序列号: " << seq_num << " (每包+1，用于检测丢包)" << std::endl;
 			std::cout << "[RTP] 时间戳: " << current_timestamp << " (90kHz时钟，基于实际时间)" << std::endl;
 			std::cout << "[RTP] SSRC: 0x" << std::hex << ssrc << std::dec << " (同步源标识)" << std::endl;
-			std::cout << "[RTP] 扩展头Profile: 0xFFFF (自定义)" << std::endl;
-			std::cout << "[RTP] 扩展头数据: 发送时间=" << send_time_ms << " ms" << std::endl;
 			std::cout << "[RTP] -----------------------------------------" << std::endl;
-			std::cout << "[RTP] 载荷大小: " << payload_size << " 字节" << std::endl;
-			std::cout << "[RTP] RTP总大小: " << total_size << " 字节 (基本头12 + 扩展头8 + 载荷" << payload_size << ")" << std::endl;
+			std::cout << "[RTP] H.264载荷: " << payload_size << " 字节" << std::endl;
+			std::cout << "[RTP] RTP总大小: " << total_size << " 字节 (RTP头12 + H.264载荷" << payload_size << ")" << std::endl;
 			std::cout << "[RTP] H.264内容: " << nal_desc << std::endl;
 			std::cout << "[RTP] 已发送包数: " << packet_count << std::endl;
 			std::cout << "[RTP检测] ========================================\n" << std::endl;
@@ -405,12 +381,50 @@ void Recorder::send_rtp_packet(uint8_t* payload, int payload_size, bool marker)
 	seq_num++;
 }
 
+// 获取NTP时间戳（64位）用于SEI
+static uint64_t get_ntp_timestamp() {
+	auto now = std::chrono::system_clock::now();
+	auto duration = now.time_since_epoch();
+	const uint64_t NTP_UNIX_OFFSET = 2208988800ULL;
+	auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration).count();
+	auto usecs = std::chrono::duration_cast<std::chrono::microseconds>(duration).count() % 1000000;
+	uint32_t ntp_msw = (uint32_t)(secs + NTP_UNIX_OFFSET);
+	uint32_t ntp_lsw = (uint32_t)((usecs * 4294967296ULL) / 1000000);
+	return ((uint64_t)ntp_msw << 32) | ntp_lsw;
+}
+
+// 自定义UUID用于标识我们的SEI时间戳数据
+// UUID: "LATENCY_TS_UUID!" (16字节)
+static const uint8_t SEI_UUID[16] = {
+	'L', 'A', 'T', 'E', 'N', 'C', 'Y', '_',
+	'T', 'S', '_', 'U', 'U', 'I', 'D', '!'
+};
+
 void Recorder::send_h264_data(uint8_t* data, int size)
 {
 	// 处理可能包含多个NAL单元的编码包
 	// FFmpeg编码器输出的包格式：起始码(3或4字节) + NAL单元数据 + 起始码 + NAL单元数据 + ...
 	constexpr int MAX_RTP_PAYLOAD = 1400; // MTU - IP头 - UDP头 - RTP头
 	int pos = 0;
+	
+	// 构建SEI NAL单元（user_data_unregistered类型）
+	// 格式: [NAL头 0x06] [payload_type=5] [payload_size=24] [UUID 16字节] [NTP时间戳 8字节]
+	// 使用采集时间戳（current_capture_ntp）而不是当前时间
+	auto build_sei_nal = [this](uint8_t* buf) -> int {
+		uint64_t ntp = current_capture_ntp;  // 使用采集时的时间戳
+		int idx = 0;
+		buf[idx++] = 0x06;  // NAL type = 6 (SEI)
+		buf[idx++] = 5;     // payload_type = 5 (user_data_unregistered)
+		buf[idx++] = 24;    // payload_size = 16 (UUID) + 8 (NTP timestamp)
+		memcpy(buf + idx, SEI_UUID, 16);
+		idx += 16;
+		// NTP时间戳（大端序）
+		for (int i = 7; i >= 0; i--) {
+			buf[idx++] = (ntp >> (i * 8)) & 0xFF;
+		}
+		buf[idx++] = 0x80;  // RBSP trailing bits
+		return idx;  // 总共28字节
+	};
 	
 	// 辅助函数：发送单个NAL单元
 	auto send_single_nal = [this](uint8_t* nal_data, int nal_size) {
@@ -429,7 +443,7 @@ void Recorder::send_h264_data(uint8_t* data, int size)
 		else {
 			// FU-A分片模式
 			uint8_t nal_header = nal_data[0];
-			uint8_t fu_indicator = (nal_header & 0xE0) | 28; // FU-A type = 28
+			uint8_t fu_indicator = (nal_header & 0xE0) | 28; //保留原始NAL头的F和NRI位同时设置type为28
 			uint8_t fu_header = nal_type;
 			
 			int frag_offset = 1; // 跳过原始NAL头
@@ -469,6 +483,8 @@ void Recorder::send_h264_data(uint8_t* data, int size)
 	};
 	
 	// 查找并处理所有NAL单元
+	bool sei_sent_for_this_frame = false;  // 每帧只发送一次SEI
+	
 	while (pos < size) {
 		// 跳过当前起始码（如果存在）
 		int start_code_len = 0;
@@ -502,6 +518,16 @@ void Recorder::send_h264_data(uint8_t* data, int size)
 		// 提取NAL单元数据（从nal_start到next_start_pos）
 		int nal_size = next_start_pos - nal_start;
 		if (nal_size > 0) {
+			uint8_t nal_type = data[nal_start] & 0x1F;
+			
+			// 在IDR帧(5)或P帧(1)之前插入SEI（每帧一次）
+			if (!sei_sent_for_this_frame && (nal_type == 5 || nal_type == 1)) {
+				uint8_t sei_buf[32];
+				int sei_size = build_sei_nal(sei_buf);
+				send_single_nal(sei_buf, sei_size);
+				sei_sent_for_this_frame = true;
+			}
+			
 			send_single_nal(data + nal_start, nal_size);
 		}
 		
@@ -582,6 +608,17 @@ void Recorder::CaptureLoop()
 	bool first_frame = true;
 	auto last_report = std::chrono::steady_clock::now();
 	
+	// 检查是否为原始格式（无需解码）
+	AVCodecParameters* codecpar = fmtctx_input->streams[input_index]->codecpar;
+	bool is_raw_format = (codecpar->format == AV_PIX_FMT_NV12 || 
+	                      codecpar->format == AV_PIX_FMT_YUV420P ||
+	                      codecpar->format == AV_PIX_FMT_YUYV422 ||
+	                      codecpar->format == AV_PIX_FMT_UYVY422);
+	
+	if (is_raw_format) {
+		std::cout << "[采集线程] 检测到原始格式(" << codecpar->format << ")，跳过解码步骤" << std::endl;
+	}
+	
 	std::cout << "[采集线程] 开始采集..." << std::endl;
 	if (max_duration_sec > 0) {
 		std::cout << "[采集线程] 录制时长限制: " << max_duration_sec << " 秒" << std::endl;
@@ -609,72 +646,90 @@ void Recorder::CaptureLoop()
 		
 		if (packet->stream_index == input_index)
 		{
-			// 解码摄像头数据
-			ret = avcodec_send_packet(dec_ctx, packet);
-			if (ret >= 0)
+			bool frame_ready = false;
+			
+			if (is_raw_format) {
+				// 原始格式：直接从 packet 构建 AVFrame，跳过解码器
+				input_frame->format = codecpar->format;
+				input_frame->width = codecpar->width;
+				input_frame->height = codecpar->height;
+				
+				// 直接映射 packet 数据到 frame（零拷贝）
+				ret = av_image_fill_arrays(input_frame->data, input_frame->linesize,
+					packet->data, (AVPixelFormat)codecpar->format,
+					codecpar->width, codecpar->height, 1);
+				frame_ready = (ret > 0);
+			} else {
+				// 压缩格式（如MJPEG）：需要解码
+				ret = avcodec_send_packet(dec_ctx, packet);
+				if (ret >= 0) {
+					ret = avcodec_receive_frame(dec_ctx, input_frame);
+					frame_ready = (ret == 0);
+				}
+			}
+			
+			if (frame_ready)
 			{
-				ret = avcodec_receive_frame(dec_ctx, input_frame);
-				if (ret == 0)
+				// 记录第一帧时间
+				auto frame_time = std::chrono::steady_clock::now();
+				if (first_frame) {
+					std::cout << "[采集] 摄像头输出格式: " << input_frame->format 
+					          << (is_raw_format ? " (nv12是原始像素格式，无需解码)" : " (需要解码)") << std::endl;
+					first_frame_time = frame_time;
+					first_frame = false;
+				}
+				
+				// 计算自第一帧以来的时间（微秒）
+				auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+					frame_time - first_frame_time).count();
+				
+				// 创建输出帧
+				AVFrame* output_frame = av_frame_alloc();
+				output_frame->format = codecCtx->pix_fmt;
+				output_frame->width = width;
+				output_frame->height = height;
+				// 将实际时间转换为 PTS (time_base = 1/fps)
+				output_frame->pts = (elapsed_us * fps) / 1000000;
+				
+				if (av_frame_get_buffer(output_frame, 32) >= 0)
 				{
-					// 记录第一帧时间
-					auto frame_time = std::chrono::steady_clock::now();
-					if (first_frame) {
-						first_frame_time = frame_time;
-						first_frame = false;
-					}
+					// 缩放和颜色转换
+					sws_scale(swsctx, input_frame->data, input_frame->linesize,
+						0, input_frame->height, output_frame->data, output_frame->linesize);
 					
-					// 计算自第一帧以来的时间（微秒）
-					auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-						frame_time - first_frame_time).count();
-					
-					// 创建输出帧
-					AVFrame* output_frame = av_frame_alloc();
-					output_frame->format = codecCtx->pix_fmt;
-					output_frame->width = width;
-					output_frame->height = height;
-					// 将实际时间转换为 PTS (time_base = 1/fps)
-					// elapsed_us 微秒 -> PTS = elapsed_us * fps / 1000000
-					output_frame->pts = (elapsed_us * fps) / 1000000;
-					
-					if (av_frame_get_buffer(output_frame, 32) >= 0)
-					{
-						// 缩放和颜色转换
-						sws_scale(swsctx, input_frame->data, input_frame->linesize,
-							0, input_frame->height, output_frame->data, output_frame->linesize);
+					// 水平翻转（左右镜像）- 只翻转实际像素宽度
+					for (int plane = 0; plane < 3; plane++) {
+						int plane_width = (plane == 0) ? output_frame->width : (output_frame->width >> 1);
+						int plane_height = (plane == 0) ? output_frame->height : (output_frame->height >> 1);
+						uint8_t* data = output_frame->data[plane];
 						
-						// 水平翻转（左右镜像）- 只翻转实际像素宽度
-						for (int plane = 0; plane < 3; plane++) {
-							int plane_width = (plane == 0) ? output_frame->width : (output_frame->width >> 1);
-							int plane_height = (plane == 0) ? output_frame->height : (output_frame->height >> 1);
-							uint8_t* data = output_frame->data[plane];
-							
-							for (int y = 0; y < plane_height; y++) {
-								uint8_t* row = data + y * output_frame->linesize[plane];
-								for (int x = 0; x < plane_width / 2; x++) {
-									uint8_t temp = row[x];
-									row[x] = row[plane_width - 1 - x];
-									row[plane_width - 1 - x] = temp;
-								}
+						for (int y = 0; y < plane_height; y++) {
+							uint8_t* row = data + y * output_frame->linesize[plane];
+							for (int x = 0; x < plane_width / 2; x++) {
+								uint8_t temp = row[x];
+								row[x] = row[plane_width - 1 - x];
+								row[plane_width - 1 - x] = temp;
 							}
 						}
-						
-						// 放入队列供编码线程处理
-						frame_queue.push(output_frame);
-						frame_count++;
-						
-						// 每秒报告一次
-						auto now = std::chrono::steady_clock::now();
-						if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report).count() >= 5)
-						{
-							std::cout << "[采集] 已采集 " << frame_count << " 帧, 队列大小: " 
-								      << frame_queue.size() << std::endl;
-							last_report = now;
-						}
 					}
-					else
+					
+					// 放入队列供编码线程处理（带采集时间戳）
+					uint64_t capture_ntp = get_ntp_timestamp();
+					frame_queue.push(output_frame, capture_ntp);
+					frame_count++;
+					
+					// 每5秒报告一次
+					auto now = std::chrono::steady_clock::now();
+					if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report).count() >= 5)
 					{
-						av_frame_free(&output_frame);
+						std::cout << "[采集] 已采集 " << frame_count << " 帧, 队列大小: " 
+							      << frame_queue.size() << std::endl;
+						last_report = now;
 					}
+				}
+				else
+				{
+					av_frame_free(&output_frame);
 				}
 			}
 		}
@@ -708,9 +763,12 @@ void Recorder::EncodeLoop()
 
 	while (is_running.load() || frame_queue.size() > 0)
 	{
-		// 从队列获取帧
-		AVFrame* frame = frame_queue.pop(100);
-		if (!frame) continue;
+		// 从队列获取帧（带采集时间戳）
+		TimestampedFrame tf = frame_queue.pop_with_timestamp(100);
+		if (!tf.frame) continue;
+		
+		AVFrame* frame = tf.frame;
+		current_capture_ntp = tf.capture_ntp;  // 保存采集时间戳供SEI使用
 
 		// 更新RTP时间戳：基于实际时间（90kHz时钟）
 		// elapsed_ms * 90 = elapsed_ms * 90000 / 1000
