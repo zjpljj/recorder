@@ -84,6 +84,10 @@ private:
 	size_t max_size = 30; // Max buffer for 1 second of frames
 };
 
+// 设备枚举工具函数
+std::vector<std::string> enumerate_video_devices();
+std::string get_first_video_device();
+
 class Recorder
 {
 public:

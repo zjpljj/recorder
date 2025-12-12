@@ -2,10 +2,86 @@
 #include<chrono>
 #include<iomanip>
 #include<vector>
+#include<regex>
 
 extern "C" {
 #include <libavutil/imgutils.h>  // for av_image_fill_arrays
 }
+
+#ifdef _WIN32
+#include <dshow.h>
+#pragma comment(lib, "strmiids.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+
+// 使用 DirectShow 枚举视频设备（这是 Windows 标准方式）
+std::vector<std::string> enumerate_video_devices() {
+    std::vector<std::string> devices;
+    
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool need_uninit = SUCCEEDED(hr);
+    
+    ICreateDevEnum* pDevEnum = nullptr;
+    hr = CoCreateInstance(CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER,
+                          IID_ICreateDevEnum, (void**)&pDevEnum);
+    
+    if (SUCCEEDED(hr)) {
+        IEnumMoniker* pEnum = nullptr;
+        hr = pDevEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &pEnum, 0);
+        
+        if (hr == S_OK && pEnum) {
+            IMoniker* pMoniker = nullptr;
+            while (pEnum->Next(1, &pMoniker, NULL) == S_OK) {
+                IPropertyBag* pPropBag = nullptr;
+                hr = pMoniker->BindToStorage(0, 0, IID_IPropertyBag, (void**)&pPropBag);
+                
+                if (SUCCEEDED(hr)) {
+                    VARIANT var;
+                    VariantInit(&var);
+                    hr = pPropBag->Read(L"FriendlyName", &var, 0);
+                    
+                    if (SUCCEEDED(hr)) {
+                        // 转换宽字符到 UTF-8
+                        int len = WideCharToMultiByte(CP_UTF8, 0, var.bstrVal, -1, NULL, 0, NULL, NULL);
+                        std::string name(len - 1, 0);
+                        WideCharToMultiByte(CP_UTF8, 0, var.bstrVal, -1, &name[0], len, NULL, NULL);
+                        devices.push_back(name);
+                        VariantClear(&var);
+                    }
+                    pPropBag->Release();
+                }
+                pMoniker->Release();
+            }
+            pEnum->Release();
+        }
+        pDevEnum->Release();
+    }
+    
+    if (need_uninit) {
+        CoUninitialize();
+    }
+    
+    return devices;
+}
+
+std::string get_first_video_device() {
+    auto devices = enumerate_video_devices();
+    if (devices.empty()) {
+        return "";
+    }
+    return devices[0];
+}
+
+#else
+// Linux/Mac: 使用 v4l2 或其他方式
+std::vector<std::string> enumerate_video_devices() {
+    return {"/dev/video0"};
+}
+
+std::string get_first_video_device() {
+    return "/dev/video0";
+}
+#endif
 
 Recorder::Recorder(std::string& _server_ip, int _server_port, std::string& _device_name,
 	int _width, int _height, int _fps, int _max_duration_sec)
@@ -129,26 +205,52 @@ int Recorder::init_encoder()
 		const char* codec_name = codec->name;
 		if (strcmp(codec_name, "h264_amf") == 0) {
 			// AMD AMF 参数 - 优化实时流
-			av_dict_set(&codec_options, "usage", "lowlatency", 0);
-			av_dict_set(&codec_options, "quality", "speed", 0);
-			av_dict_set(&codec_options, "rc", "cbr", 0);
-			av_dict_set(&codec_options, "bitrate", "2M", 0);
+			av_dict_set(&codec_options, "usage", "lowlatency", 0);       // 低延迟模式
+			av_dict_set(&codec_options, "quality", "speed", 0);          // 速度优先
+			av_dict_set(&codec_options, "rc", "cbr", 0);                 // CBR 码率控制
+			av_dict_set(&codec_options, "b", "2M", 0);                   // 目标码率 2Mbps
+			av_dict_set(&codec_options, "maxrate", "2M", 0);             // 最大码率限制
+			av_dict_set(&codec_options, "bufsize", "4M", 0);             // 缓冲区大小
+			av_dict_set(&codec_options, "rc_lookahead", "0", 0);         // 禁用前瞻
 			av_dict_set(&codec_options, "header_insertion_mode", "idr", 0);
-			av_dict_set(&codec_options, "forced_idr", "1", 0);  // 必须有这个才能产生IDR
-			std::cout << "[AMF编码器] GOP=" << codecCtx->gop_size << ", forced_idr=1" << std::endl;
+			av_dict_set(&codec_options, "forced_idr", "1", 0);           // 强制IDR帧
+			av_dict_set(&codec_options, "filler_data", "0", 0);          // 禁用填充数据
+			av_dict_set(&codec_options, "vbaq", "0", 0);                 // 禁用VBAQ（加速）
+			av_dict_set(&codec_options, "preanalysis", "0", 0);          // 禁用预分析（加速）
+			std::cout << "[AMF编码器] GOP=" << codecCtx->gop_size << ", CBR=2Mbps, 低延迟模式" << std::endl;
 		}
 		else if (strcmp(codec_name, "h264_qsv") == 0) {
-			// Intel QSV 参数
-			av_dict_set(&codec_options, "preset", "veryfast", 0);
-			av_dict_set(&codec_options, "look_ahead", "0", 0);
-			av_dict_set(&codec_options, "repeat_pps", "1", 0); // 重复PPS
+			// Intel QSV 参数 - 优化实时流
+			av_dict_set(&codec_options, "preset", "veryfast", 0);     // 最快预设
+			av_dict_set(&codec_options, "look_ahead", "0", 0);        // 禁用前瞻
+			av_dict_set(&codec_options, "look_ahead_depth", "0", 0);  // 前瞻深度0
+			av_dict_set(&codec_options, "b", "2M", 0);                // 目标码率 2Mbps
+			av_dict_set(&codec_options, "maxrate", "2M", 0);          // 最大码率
+			av_dict_set(&codec_options, "bufsize", "4M", 0);          // 缓冲区
+			av_dict_set(&codec_options, "repeat_pps", "1", 0);        // 重复PPS
+			av_dict_set(&codec_options, "low_delay_brc", "1", 0);     // 低延迟码率控制
+			av_dict_set(&codec_options, "async_depth", "1", 0);       // 最小异步深度
+			std::cout << "[QSV编码器] GOP=" << codecCtx->gop_size << ", 2Mbps, 低延迟模式" << std::endl;
 		}
 		else if (strcmp(codec_name, "h264_nvenc") == 0) {
-			// NVIDIA NVENC 参数
-			av_dict_set(&codec_options, "preset", "p1", 0);
-			av_dict_set(&codec_options, "tune", "ull", 0);
-			av_dict_set(&codec_options, "zerolatency", "1", 0);
-			av_dict_set(&codec_options, "forced-idr", "1", 0); // 强制IDR帧
+			// NVIDIA NVENC 参数 - 优化实时流，与AMF对齐
+			av_dict_set(&codec_options, "preset", "p1", 0);           // 最快预设 (p1=fastest)
+			av_dict_set(&codec_options, "tune", "ull", 0);            // Ultra Low Latency
+			av_dict_set(&codec_options, "rc", "cbr", 0);              // CBR 码率控制，避免缓冲区溢出
+			av_dict_set(&codec_options, "cbr", "1", 0);               // 强制 CBR
+			av_dict_set(&codec_options, "b", "2M", 0);                // 目标码率 2Mbps
+			av_dict_set(&codec_options, "maxrate", "2M", 0);          // 最大码率限制
+			av_dict_set(&codec_options, "bufsize", "4M", 0);          // 缓冲区大小 (2倍码率)
+			av_dict_set(&codec_options, "delay", "0", 0);             // 零延迟
+			av_dict_set(&codec_options, "zerolatency", "1", 0);       // 零延迟模式
+			av_dict_set(&codec_options, "rc-lookahead", "0", 0);      // 禁用前瞻
+			av_dict_set(&codec_options, "no-scenecut", "1", 0);       // 禁用场景切换检测
+			av_dict_set(&codec_options, "forced-idr", "1", 0);        // 强制IDR帧
+			av_dict_set(&codec_options, "strict_gop", "1", 0);        // 严格GOP
+			av_dict_set(&codec_options, "b_adapt", "0", 0);           // 禁用B帧自适应
+			av_dict_set(&codec_options, "spatial-aq", "0", 0);        // 禁用空间AQ（加速）
+			av_dict_set(&codec_options, "temporal-aq", "0", 0);       // 禁用时间AQ（加速）
+			std::cout << "[NVENC编码器] GOP=" << codecCtx->gop_size << ", CBR=2Mbps, ULL模式" << std::endl;
 		}
 	}
 	else {
@@ -198,36 +300,98 @@ void Recorder::init_input()
 {
 	avdevice_register_all();
 	std::cout << "FFmpeg version: " << av_version_info() << std::endl;
-	std::cout << "av_find_input_format(\"dshow\") = "
-		<< (av_find_input_format("dshow") ? "success" : "failed") << std::endl;
 
 	const AVInputFormat* input_fmt = av_find_input_format("dshow");
 	if (!input_fmt) throw std::runtime_error("输入格式未找到...\n");
 
-	// 构造正确的 dshow 输入 URL
-	std::string input_url = "video=" + (device_name.empty() ? "USB Video Device" : device_name);
+	// 自动检测摄像头设备
+	std::string actual_device = device_name;
+	if (actual_device.empty()) {
+		std::cout << "[设备] 正在检测可用摄像头..." << std::endl;
+		auto devices = enumerate_video_devices();
+		
+		if (devices.empty()) {
+			throw std::runtime_error("未检测到任何摄像头设备！请确认摄像头已连接。");
+		}
+		
+		std::cout << "[设备] 检测到 " << devices.size() << " 个摄像头:" << std::endl;
+		for (size_t i = 0; i < devices.size(); i++) {
+			std::cout << "  [" << i << "] " << devices[i] << std::endl;
+		}
+		
+		actual_device = devices[0];
+		std::cout << "[设备] 自动选择: " << actual_device << std::endl;
+	}
 
-	AVDictionary* options = nullptr;
-	
-	av_dict_set(&options, "video_size", (std::to_string(width) + "x" + std::to_string(height)).c_str(), 0);
-	av_dict_set(&options, "framerate", std::to_string(fps).c_str(), 0);
-	// 使用nv12格式（如果摄像头支持，处理更快）
-	av_dict_set(&options, "pixel_format", "nv12", 0);
-	// 适当的缓冲区大小（太大会增加延迟）
-	av_dict_set(&options, "rtbufsize", "16777216", 0); // 16MB
-	// 低延迟设置
-	av_dict_set(&options, "fflags", "nobuffer", 0);
-	av_dict_set(&options, "analyzeduration", "0", 0);
-	av_dict_set(&options, "probesize", "32768", 0);
-	
+	// 构造 dshow 输入 URL
+	std::string input_url = "video=" + actual_device;
 
-	int ret = avformat_open_input(&fmtctx_input, input_url.c_str(), input_fmt, &options);
-	av_dict_free(&options); // 正确释放 AVDictionary
+	// 尝试多种参数组合打开摄像头
+	struct VideoConfig {
+		int w, h, f;
+		const char* pix_fmt;
+		const char* desc;
+	};
+	
+	// 按优先级尝试不同配置
+	std::vector<VideoConfig> configs = {
+		{width, height, fps, "nv12", "用户指定参数+nv12"},
+		{width, height, fps, "yuyv422", "用户指定参数+yuyv422"},
+		{width, height, fps, nullptr, "用户指定参数+默认格式"},
+		{640, 480, 30, "yuyv422", "640x480@30fps+yuyv422"},
+		{640, 480, 30, nullptr, "640x480@30fps+默认格式"},
+		{0, 0, 0, nullptr, "摄像头默认参数"}
+	};
+	
+	int ret = -1;
+	for (const auto& cfg : configs) {
+		AVDictionary* options = nullptr;
+		
+		if (cfg.w > 0 && cfg.h > 0) {
+			av_dict_set(&options, "video_size", (std::to_string(cfg.w) + "x" + std::to_string(cfg.h)).c_str(), 0);
+		}
+		if (cfg.f > 0) {
+			av_dict_set(&options, "framerate", std::to_string(cfg.f).c_str(), 0);
+		}
+		if (cfg.pix_fmt) {
+			av_dict_set(&options, "pixel_format", cfg.pix_fmt, 0);
+		}
+		// 通用设置
+		av_dict_set(&options, "rtbufsize", "16777216", 0);
+		av_dict_set(&options, "fflags", "nobuffer", 0);
+		av_dict_set(&options, "analyzeduration", "0", 0);
+		av_dict_set(&options, "probesize", "32768", 0);
+		
+		std::cout << "[设备] 尝试: " << cfg.desc << "..." << std::endl;
+		
+		ret = avformat_open_input(&fmtctx_input, input_url.c_str(), input_fmt, &options);
+		av_dict_free(&options);
+		
+		if (ret >= 0) {
+			std::cout << "[设备] 成功: " << cfg.desc << std::endl;
+			// 更新实际使用的分辨率（如果使用了回退配置）
+			if (cfg.w > 0 && cfg.h > 0 && (cfg.w != width || cfg.h != height)) {
+				std::cout << "[设备] 注意: 分辨率从 " << width << "x" << height 
+				          << " 调整为 " << cfg.w << "x" << cfg.h << std::endl;
+				width = cfg.w;
+				height = cfg.h;
+			}
+			if (cfg.f > 0 && cfg.f != fps) {
+				std::cout << "[设备] 注意: 帧率从 " << fps << " 调整为 " << cfg.f << std::endl;
+				fps = cfg.f;
+			}
+			break;
+		}
+		
+		char errbuf[256];
+		av_strerror(ret, errbuf, sizeof(errbuf));
+		std::cout << "[设备] 失败: " << errbuf << std::endl;
+	}
 
 	if (ret < 0) {
 		char errbuf[256];
 		av_strerror(ret, errbuf, sizeof(errbuf));
-		throw std::runtime_error(std::string("打开设备失败: ") + errbuf);
+		throw std::runtime_error(std::string("打开设备失败(已尝试所有配置): ") + errbuf);
 	}
 
 	if (avformat_find_stream_info(fmtctx_input, nullptr) < 0)
