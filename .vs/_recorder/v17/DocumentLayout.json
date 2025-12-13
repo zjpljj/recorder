@@ -22,7 +22,7 @@
       "DocumentGroups": [
         {
           "DockedWidth": 200,
-          "SelectedChildIndex": 3,
+          "SelectedChildIndex": 2,
           "Children": [
             {
               "$type": "Bookmark",
@@ -43,6 +43,19 @@
             },
             {
               "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "recorder.cpp",
+              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
+              "RelativeDocumentMoniker": "_recorder\\recorder.cpp",
+              "ToolTip": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
+              "RelativeToolTip": "_recorder\\recorder.cpp",
+              "ViewState": "AQIAAAAAAAAAAAAAAAAAAG0AAAA4AAAA",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
+              "WhenOpened": "2025-10-18T15:16:03.334Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
               "DocumentIndex": 1,
               "Title": "mian.cpp",
               "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\mian.cpp",
@@ -51,21 +64,7 @@
               "RelativeToolTip": "_recorder\\mian.cpp",
               "ViewState": "AQIAAFUAAAAAAAAAAAAAAC0AAAA7AAAA",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
-              "WhenOpened": "2025-10-18T15:15:39.318Z",
-              "EditorCaption": ""
-            },
-            {
-              "$type": "Document",
-              "DocumentIndex": 0,
-              "Title": "recorder.cpp",
-              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
-              "RelativeDocumentMoniker": "_recorder\\recorder.cpp",
-              "ToolTip": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
-              "RelativeToolTip": "_recorder\\recorder.cpp",
-              "ViewState": "AQIAAOMDAAAAAAAAAAAAAIoAAABCAAAA",
-              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
-              "WhenOpened": "2025-10-18T15:16:03.334Z",
-              "EditorCaption": ""
+              "WhenOpened": "2025-10-18T15:15:39.318Z"
             }
           ]
         }

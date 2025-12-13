@@ -3,6 +3,7 @@
 #include<iomanip>
 #include<vector>
 #include<regex>
+#include<set>
 
 extern "C" {
 #include <libavutil/imgutils.h>  // for av_image_fill_arrays
@@ -13,6 +14,183 @@ extern "C" {
 #pragma comment(lib, "strmiids.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+
+// 摄像头支持的视频格式
+struct VideoCapability {
+    int width;
+    int height;
+    int fps;           // 最大帧率
+    std::string format; // 像素格式名称 (YUY2, NV12, MJPG等)
+    GUID mediaSubtype; // DirectShow 媒体子类型
+};
+
+// 查询摄像头支持的所有视频格式
+std::vector<VideoCapability> query_camera_capabilities(const std::string& device_name) {
+    std::vector<VideoCapability> caps;
+    
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool need_uninit = SUCCEEDED(hr);
+    
+    ICreateDevEnum* pDevEnum = nullptr;
+    hr = CoCreateInstance(CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER,
+                          IID_ICreateDevEnum, (void**)&pDevEnum);
+    
+    if (FAILED(hr)) {
+        if (need_uninit) CoUninitialize();
+        return caps;
+    }
+    
+    IEnumMoniker* pEnum = nullptr;
+    hr = pDevEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &pEnum, 0);
+    
+    if (hr != S_OK || !pEnum) {
+        pDevEnum->Release();
+        if (need_uninit) CoUninitialize();
+        return caps;
+    }
+    
+    IMoniker* pMoniker = nullptr;
+    while (pEnum->Next(1, &pMoniker, NULL) == S_OK) {
+        IPropertyBag* pPropBag = nullptr;
+        hr = pMoniker->BindToStorage(0, 0, IID_IPropertyBag, (void**)&pPropBag);
+        
+        if (SUCCEEDED(hr)) {
+            VARIANT var;
+            VariantInit(&var);
+            hr = pPropBag->Read(L"FriendlyName", &var, 0);
+            
+            if (SUCCEEDED(hr)) {
+                // 转换设备名
+                int len = WideCharToMultiByte(CP_UTF8, 0, var.bstrVal, -1, NULL, 0, NULL, NULL);
+                std::string name(len - 1, 0);
+                WideCharToMultiByte(CP_UTF8, 0, var.bstrVal, -1, &name[0], len, NULL, NULL);
+                VariantClear(&var);
+                
+                // 找到目标设备
+                if (name == device_name) {
+                    // 绑定到设备获取 IBaseFilter
+                    IBaseFilter* pFilter = nullptr;
+                    hr = pMoniker->BindToObject(0, 0, IID_IBaseFilter, (void**)&pFilter);
+                    
+                    if (SUCCEEDED(hr)) {
+                        // 枚举输出引脚
+                        IEnumPins* pEnumPins = nullptr;
+                        hr = pFilter->EnumPins(&pEnumPins);
+                        
+                        if (SUCCEEDED(hr)) {
+                            IPin* pPin = nullptr;
+                            while (pEnumPins->Next(1, &pPin, NULL) == S_OK) {
+                                PIN_DIRECTION dir;
+                                pPin->QueryDirection(&dir);
+                                
+                                if (dir == PINDIR_OUTPUT) {
+                                    // 获取 IAMStreamConfig 接口
+                                    IAMStreamConfig* pConfig = nullptr;
+                                    hr = pPin->QueryInterface(IID_IAMStreamConfig, (void**)&pConfig);
+                                    
+                                    if (SUCCEEDED(hr)) {
+                                        int count = 0, size = 0;
+                                        hr = pConfig->GetNumberOfCapabilities(&count, &size);
+                                        
+                                        if (SUCCEEDED(hr) && size == sizeof(VIDEO_STREAM_CONFIG_CAPS)) {
+                                            for (int i = 0; i < count; i++) {
+                                                AM_MEDIA_TYPE* pmt = nullptr;
+                                                VIDEO_STREAM_CONFIG_CAPS scc;
+                                                
+                                                hr = pConfig->GetStreamCaps(i, &pmt, (BYTE*)&scc);
+                                                if (SUCCEEDED(hr) && pmt) {
+                                                    if (pmt->formattype == FORMAT_VideoInfo && pmt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+                                                        VIDEOINFOHEADER* pVih = (VIDEOINFOHEADER*)pmt->pbFormat;
+                                                        
+                                                        VideoCapability cap;
+                                                        cap.width = pVih->bmiHeader.biWidth;
+                                                        cap.height = abs(pVih->bmiHeader.biHeight);
+                                                        cap.fps = (pVih->AvgTimePerFrame > 0) ? (int)(10000000LL / pVih->AvgTimePerFrame) : 30;
+                                                        cap.mediaSubtype = pmt->subtype;
+                                                        
+                                                        // 识别格式名称
+                                                        if (pmt->subtype == MEDIASUBTYPE_YUY2) cap.format = "yuyv422";
+                                                        else if (pmt->subtype == MEDIASUBTYPE_NV12) cap.format = "nv12";
+                                                        else if (pmt->subtype == MEDIASUBTYPE_MJPG) cap.format = "mjpeg";
+                                                        else if (pmt->subtype == MEDIASUBTYPE_RGB24) cap.format = "bgr24";
+                                                        else cap.format = "unknown";
+                                                        
+                                                        caps.push_back(cap);
+                                                    }
+                                                    
+                                                    if (pmt->cbFormat) CoTaskMemFree(pmt->pbFormat);
+                                                    if (pmt->pUnk) pmt->pUnk->Release();
+                                                    CoTaskMemFree(pmt);
+                                                }
+                                            }
+                                        }
+                                        pConfig->Release();
+                                    }
+                                }
+                                pPin->Release();
+                            }
+                            pEnumPins->Release();
+                        }
+                        pFilter->Release();
+                    }
+                    pPropBag->Release();
+                    pMoniker->Release();
+                    break; // 找到目标设备，退出循环
+                }
+            }
+            pPropBag->Release();
+        }
+        pMoniker->Release();
+    }
+    
+    pEnum->Release();
+    pDevEnum->Release();
+    if (need_uninit) CoUninitialize();
+    
+    return caps;
+}
+
+// 从能力列表中选择最佳配置（最接近目标分辨率）
+VideoCapability select_best_capability(const std::vector<VideoCapability>& caps, int target_w, int target_h, int target_fps) {
+    VideoCapability best = {640, 480, 30, "yuyv422", MEDIASUBTYPE_YUY2}; // 默认值
+    int best_score = -1;
+    
+    for (const auto& cap : caps) {
+        // 跳过 MJPEG（需要解码，延迟高）
+        if (cap.format == "mjpeg") continue;
+        
+        // 计算分数：分辨率越接近目标越好，优先选择 >= 目标的
+        int w_diff = cap.width - target_w;
+        int h_diff = cap.height - target_h;
+        
+        // 分辨率匹配度（负分表示小于目标，正分表示大于等于目标）
+        int res_score = 0;
+        if (cap.width >= target_w && cap.height >= target_h) {
+            // 大于等于目标：越接近越好
+            res_score = 10000 - (w_diff + h_diff);
+        } else {
+            // 小于目标：按比例给分
+            res_score = (cap.width * cap.height * 100) / (target_w * target_h);
+        }
+        
+        // 帧率匹配度
+        int fps_score = (cap.fps >= target_fps) ? 1000 : cap.fps * 10;
+        
+        // 格式优先级：nv12 > yuyv422 > 其他
+        int fmt_score = 0;
+        if (cap.format == "nv12") fmt_score = 200;
+        else if (cap.format == "yuyv422") fmt_score = 100;
+        
+        int total_score = res_score + fps_score + fmt_score;
+        
+        if (total_score > best_score) {
+            best_score = total_score;
+            best = cap;
+        }
+    }
+    
+    return best;
+}
 
 // 使用 DirectShow 枚举视频设备（这是 Windows 标准方式）
 std::vector<std::string> enumerate_video_devices() {
@@ -157,20 +335,41 @@ int Recorder::start()
 }
 int Recorder::init_encoder()
 {
-	//获取编码器 - 优先使用硬件编码
+	//获取编码器 - 优先使用硬件编码，通过实际打开测试可用性
 	const AVCodec* codec = nullptr;
 	bool use_hw = false;
 	
-	// 尝试硬件编码器（按优先级）
-	const char* hw_encoders[] = {"h264_amf", "h264_qsv", "h264_nvenc", nullptr};
-	const char* hw_names[] = {"AMD AMF", "Intel QSV", "NVIDIA NVENC"};
+	// 尝试硬件编码器（按优先级：NVENC > AMF > QSV）
+	const char* hw_encoders[] = {"h264_nvenc", "h264_amf", "h264_qsv", nullptr};
+	const char* hw_names[] = {"NVIDIA NVENC", "AMD AMF", "Intel QSV"};
 	
 	for (int i = 0; hw_encoders[i] != nullptr; i++) {
-		codec = avcodec_find_encoder_by_name(hw_encoders[i]);
-		if (codec) {
+		const AVCodec* test_codec = avcodec_find_encoder_by_name(hw_encoders[i]);
+		if (!test_codec) continue;
+		
+		// 尝试打开编码器来验证硬件是否真的可用
+		AVCodecContext* test_ctx = avcodec_alloc_context3(test_codec);
+		if (!test_ctx) continue;
+		
+		test_ctx->width = width;
+		test_ctx->height = height;
+		test_ctx->time_base = {1, fps};
+		test_ctx->framerate = {fps, 1};
+		test_ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+		test_ctx->gop_size = 30;
+		test_ctx->max_b_frames = 0;
+		
+		int ret = avcodec_open2(test_ctx, test_codec, nullptr);
+		avcodec_free_context(&test_ctx);
+		
+		if (ret >= 0) {
+			// 硬件编码器可用
+			codec = test_codec;
 			std::cout << "[编码器] 使用 " << hw_names[i] << " 硬件编码" << std::endl;
 			use_hw = true;
 			break;
+		} else {
+			std::cout << "[编码器] " << hw_names[i] << " 不可用，尝试下一个..." << std::endl;
 		}
 	}
 	
@@ -326,72 +525,82 @@ void Recorder::init_input()
 	// 构造 dshow 输入 URL
 	std::string input_url = "video=" + actual_device;
 
-	// 尝试多种参数组合打开摄像头
-	struct VideoConfig {
-		int w, h, f;
-		const char* pix_fmt;
-		const char* desc;
-	};
+#ifdef _WIN32
+	// 查询摄像头支持的能力
+	std::cout << "[设备] 正在查询摄像头能力..." << std::endl;
+	auto caps = query_camera_capabilities(actual_device);
 	
-	// 按优先级尝试不同配置
-	std::vector<VideoConfig> configs = {
-		{width, height, fps, "nv12", "用户指定参数+nv12"},
-		{width, height, fps, "yuyv422", "用户指定参数+yuyv422"},
-		{width, height, fps, nullptr, "用户指定参数+默认格式"},
-		{640, 480, 30, "yuyv422", "640x480@30fps+yuyv422"},
-		{640, 480, 30, nullptr, "640x480@30fps+默认格式"},
-		{0, 0, 0, nullptr, "摄像头默认参数"}
-	};
+	int selected_w = width, selected_h = height, selected_fps = fps;
+	std::string selected_fmt;
 	
-	int ret = -1;
-	for (const auto& cfg : configs) {
-		AVDictionary* options = nullptr;
-		
-		if (cfg.w > 0 && cfg.h > 0) {
-			av_dict_set(&options, "video_size", (std::to_string(cfg.w) + "x" + std::to_string(cfg.h)).c_str(), 0);
-		}
-		if (cfg.f > 0) {
-			av_dict_set(&options, "framerate", std::to_string(cfg.f).c_str(), 0);
-		}
-		if (cfg.pix_fmt) {
-			av_dict_set(&options, "pixel_format", cfg.pix_fmt, 0);
-		}
-		// 通用设置
-		av_dict_set(&options, "rtbufsize", "16777216", 0);
-		av_dict_set(&options, "fflags", "nobuffer", 0);
-		av_dict_set(&options, "analyzeduration", "0", 0);
-		av_dict_set(&options, "probesize", "32768", 0);
-		
-		std::cout << "[设备] 尝试: " << cfg.desc << "..." << std::endl;
-		
-		ret = avformat_open_input(&fmtctx_input, input_url.c_str(), input_fmt, &options);
-		av_dict_free(&options);
-		
-		if (ret >= 0) {
-			std::cout << "[设备] 成功: " << cfg.desc << std::endl;
-			// 更新实际使用的分辨率（如果使用了回退配置）
-			if (cfg.w > 0 && cfg.h > 0 && (cfg.w != width || cfg.h != height)) {
-				std::cout << "[设备] 注意: 分辨率从 " << width << "x" << height 
-				          << " 调整为 " << cfg.w << "x" << cfg.h << std::endl;
-				width = cfg.w;
-				height = cfg.h;
+	if (!caps.empty()) {
+		// 打印摄像头支持的格式（去重显示）
+		std::cout << "[设备] 摄像头支持的格式:" << std::endl;
+		std::set<std::string> shown;
+		for (const auto& cap : caps) {
+			std::string key = std::to_string(cap.width) + "x" + std::to_string(cap.height) 
+			                + "@" + std::to_string(cap.fps) + "fps " + cap.format;
+			if (shown.find(key) == shown.end()) {
+				std::cout << "  " << key << std::endl;
+				shown.insert(key);
 			}
-			if (cfg.f > 0 && cfg.f != fps) {
-				std::cout << "[设备] 注意: 帧率从 " << fps << " 调整为 " << cfg.f << std::endl;
-				fps = cfg.f;
-			}
-			break;
 		}
 		
-		char errbuf[256];
-		av_strerror(ret, errbuf, sizeof(errbuf));
-		std::cout << "[设备] 失败: " << errbuf << std::endl;
+		// 智能选择最佳配置
+		auto best = select_best_capability(caps, width, height, fps);
+		selected_w = best.width;
+		selected_h = best.height;
+		selected_fps = best.fps;
+		selected_fmt = best.format;
+		
+		std::cout << "[设备] 智能选择: " << selected_w << "x" << selected_h 
+		          << "@" << selected_fps << "fps " << selected_fmt << std::endl;
+	} else {
+		std::cout << "[设备] 无法查询能力，使用默认参数" << std::endl;
 	}
+	
+	// 使用选定的参数打开摄像头
+	AVDictionary* options = nullptr;
+	av_dict_set(&options, "video_size", (std::to_string(selected_w) + "x" + std::to_string(selected_h)).c_str(), 0);
+	av_dict_set(&options, "framerate", std::to_string(selected_fps).c_str(), 0);
+	if (!selected_fmt.empty()) {
+		av_dict_set(&options, "pixel_format", selected_fmt.c_str(), 0);
+	}
+	av_dict_set(&options, "rtbufsize", "16777216", 0);
+	av_dict_set(&options, "fflags", "nobuffer", 0);
+	av_dict_set(&options, "analyzeduration", "0", 0);
+	av_dict_set(&options, "probesize", "32768", 0);
+	
+	int ret = avformat_open_input(&fmtctx_input, input_url.c_str(), input_fmt, &options);
+	av_dict_free(&options);
+	
+	if (ret >= 0) {
+		// 更新实际使用的参数
+		if (selected_w != width || selected_h != height) {
+			std::cout << "[设备] 分辨率调整: " << width << "x" << height 
+			          << " -> " << selected_w << "x" << selected_h << std::endl;
+			width = selected_w;
+			height = selected_h;
+		}
+		if (selected_fps != fps) {
+			std::cout << "[设备] 帧率调整: " << fps << " -> " << selected_fps << std::endl;
+			fps = selected_fps;
+		}
+	}
+#else
+	// 非 Windows 平台：直接尝试打开
+	AVDictionary* options = nullptr;
+	av_dict_set(&options, "video_size", (std::to_string(width) + "x" + std::to_string(height)).c_str(), 0);
+	av_dict_set(&options, "framerate", std::to_string(fps).c_str(), 0);
+	av_dict_set(&options, "rtbufsize", "16777216", 0);
+	int ret = avformat_open_input(&fmtctx_input, input_url.c_str(), input_fmt, &options);
+	av_dict_free(&options);
+#endif
 
 	if (ret < 0) {
 		char errbuf[256];
 		av_strerror(ret, errbuf, sizeof(errbuf));
-		throw std::runtime_error(std::string("打开设备失败(已尝试所有配置): ") + errbuf);
+		throw std::runtime_error(std::string("打开设备失败: ") + errbuf);
 	}
 
 	if (avformat_find_stream_info(fmtctx_input, nullptr) < 0)
