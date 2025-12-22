@@ -4,6 +4,8 @@
 #include<vector>
 #include<regex>
 #include<set>
+#include<numeric> // for accumulate
+#include<cmath>   // for abs
 
 extern "C" {
 #include <libavutil/imgutils.h>  // for av_image_fill_arrays
@@ -1088,11 +1090,52 @@ void Recorder::CaptureLoop()
 					
 					// 放入队列供编码线程处理（带采集时间戳）
 					uint64_t capture_ntp = get_ntp_timestamp();
+					
+					// 获取当前时间
+					auto now = std::chrono::steady_clock::now();
+					
+					// ============ 简单运动检测 (SAD) ============
+					// 使用Y平面计算SAD
+					int y_size = output_frame->width * output_frame->height;
+					
+					// 确保上一帧缓冲区大小正确
+					if (prev_y_plane.size() != y_size) {
+						prev_y_plane.resize(y_size);
+						// 第一帧，直接复制，不计算
+						memcpy(prev_y_plane.data(), output_frame->data[0], y_size);
+					} else {
+						// 计算SAD
+						double sad_avg = CalculateSAD(output_frame->data[0], prev_y_plane.data(), output_frame->width, output_frame->height);
+						
+						// 更新上一帧
+						memcpy(prev_y_plane.data(), output_frame->data[0], y_size);
+						
+						// 根据SAD调整码率
+						// SAD < 2: 静止
+						// SAD 2-10: 低运动
+						// SAD > 10: 高运动
+						int motion_level = 0;
+						if (sad_avg > 10.0) motion_level = 2; // High
+						else if (sad_avg > 2.0) motion_level = 1; // Low
+						else motion_level = 0; // Static
+						
+						UpdateBitrate(motion_level);
+						
+						// 每秒打印一次检测结果
+						static auto last_print = now;
+						if (std::chrono::duration_cast<std::chrono::seconds>(now - last_print).count() >= 1) {
+							std::cout << "[运动检测] SAD: " << std::fixed << std::setprecision(2) << sad_avg 
+							          << ", 级别: " << (motion_level == 2 ? "High" : (motion_level == 1 ? "Low" : "Static"))
+									  << ", 目标码率: " << current_bitrate_kbps_ << " kbps" << std::endl;
+							last_print = now;
+						}
+					}
+					// ==========================================
+
 					frame_queue.push(output_frame, capture_ntp);
 					frame_count++;
 					
 					// 每5秒报告一次
-					auto now = std::chrono::steady_clock::now();
 					if (std::chrono::duration_cast<std::chrono::seconds>(now - last_report).count() >= 5)
 					{
 						std::cout << "[采集] 已采集 " << frame_count << " 帧, 队列大小: " 
@@ -1213,4 +1256,61 @@ void Recorder::EncodeLoop()
 	double mbytes = bytes_sent / (1024.0 * 1024.0);
 	std::cout << "[编码线程] 推流结束，共编码 " << frame_count << " 帧，发送 " 
 		      << std::fixed << std::setprecision(2) << mbytes << " MB" << std::endl;
+}
+
+// ============ 运动检测与码率控制 ============
+
+double Recorder::CalculateSAD(const uint8_t* current_y, const uint8_t* prev_y, int width, int height)
+{
+	if (!current_y || !prev_y) return 0.0;
+	
+	long long sum_diff = 0;
+	int size = width * height;
+	
+	// 简单优化：每隔一个像素采样，减少计算量 (降采样 2x)
+	// 或者直接计算所有像素
+	for (int i = 0; i < size; i += 2) {
+		sum_diff += std::abs(current_y[i] - prev_y[i]);
+	}
+	
+	// 归一化 (注意采样了 1/2 的点)
+	return (double)sum_diff / (size / 2);
+}
+
+void Recorder::UpdateBitrate(int motion_level)
+{
+	uint32_t target_kbps = 2000; // 默认
+	
+	switch (motion_level) {
+		case 0: target_kbps = 500; break;  // Static
+		case 1: target_kbps = 1200; break; // Low
+		case 2: target_kbps = 3000; break; // High
+	}
+	
+	uint32_t current = current_bitrate_kbps_.load();
+	if (current != target_kbps) {
+		current_bitrate_kbps_.store(target_kbps);
+		
+		if (codecCtx) {
+			int64_t new_bitrate = target_kbps * 1000LL;
+			
+			// 通用设置
+			codecCtx->bit_rate = new_bitrate;
+			codecCtx->rc_min_rate = new_bitrate;
+			codecCtx->rc_max_rate = new_bitrate;
+			codecCtx->rc_buffer_size = (int)new_bitrate;
+			
+			// 尝试设置硬件编码器特定参数
+			if (codecCtx->codec && codecCtx->priv_data) {
+				const char* codec_name = codecCtx->codec->name;
+				// 简单的字符串包含检查
+				if (strstr(codec_name, "nvenc") || strstr(codec_name, "amf") || strstr(codec_name, "qsv")) {
+					av_opt_set_int(codecCtx->priv_data, "b", new_bitrate, 0);
+					av_opt_set_int(codecCtx->priv_data, "maxrate", new_bitrate, 0);
+				}
+			}
+			
+			std::cout << "[码率控制] 调整目标码率为 " << target_kbps << " kbps (SAD级别: " << motion_level << ")" << std::endl;
+		}
+	}
 }

@@ -9,7 +9,7 @@ int main(int argc, char* argv[])
     int height = 720;
     int fps = 30;                          // 使用硬件支持的最高帧率
     int max_duration = 0;                  // 最大录制时长（秒），0表示无限制
-
+    
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             server_ip = argv[i + 1];

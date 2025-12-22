@@ -26,6 +26,9 @@ extern "C"
 #include <libavdevice/avdevice.h>
 }
 
+// 前向声明
+// class AIClient; -> Removed
+
 // 帧数据结构：包含帧和采集时间戳
 struct TimestampedFrame {
 	AVFrame* frame;
@@ -105,6 +108,10 @@ public:
 	void Clean_up();
 	void send_h264_data(uint8_t* data, int size);
 	void send_rtp_packet(uint8_t* payload, int payload_size, bool marker);
+	
+	// Motion Detection
+	double CalculateSAD(const uint8_t* current_y, const uint8_t* prev_y, int width, int height);
+	void UpdateBitrate(int motion_level);
 
 private:
 	int width = 1280;
@@ -140,4 +147,9 @@ private:
 	
 	std::thread* capture_thread = nullptr;
 	std::thread* encode_thread = nullptr;
+	
+	// Motion Detection
+	std::vector<uint8_t> prev_y_plane;
+	std::atomic<uint32_t> current_bitrate_kbps_{2000};
+	std::chrono::steady_clock::time_point last_bitrate_adj_time_;
 };

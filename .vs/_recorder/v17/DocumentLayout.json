@@ -22,7 +22,7 @@
       "DocumentGroups": [
         {
           "DockedWidth": 200,
-          "SelectedChildIndex": 2,
+          "SelectedChildIndex": 3,
           "Children": [
             {
               "$type": "Bookmark",
@@ -36,22 +36,10 @@
               "RelativeDocumentMoniker": "_recorder\\video.h",
               "ToolTip": "D:\\english\\_recorder\\_recorder\\video.h",
               "RelativeToolTip": "_recorder\\video.h",
-              "ViewState": "AQIAAGkAAAAAAAAAAAAqwHMAAAAQAAAA",
+              "ViewState": "AQIAAF8AAAAAAAAAAAAUwHoAAAALAAAA",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000680|",
               "WhenOpened": "2025-10-18T15:16:28.403Z",
-              "IsPinned": true
-            },
-            {
-              "$type": "Document",
-              "DocumentIndex": 0,
-              "Title": "recorder.cpp",
-              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
-              "RelativeDocumentMoniker": "_recorder\\recorder.cpp",
-              "ToolTip": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
-              "RelativeToolTip": "_recorder\\recorder.cpp",
-              "ViewState": "AQIAAAAAAAAAAAAAAAAAAG0AAAA4AAAA",
-              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
-              "WhenOpened": "2025-10-18T15:16:03.334Z",
+              "IsPinned": true,
               "EditorCaption": ""
             },
             {
@@ -62,9 +50,23 @@
               "RelativeDocumentMoniker": "_recorder\\mian.cpp",
               "ToolTip": "D:\\english\\_recorder\\_recorder\\mian.cpp",
               "RelativeToolTip": "_recorder\\mian.cpp",
-              "ViewState": "AQIAAFUAAAAAAAAAAAAAAC0AAAA7AAAA",
+              "ViewState": "AQIAAAMAAAAAAAAAAAAAAAYAAAASAAAA",
               "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
-              "WhenOpened": "2025-10-18T15:15:39.318Z"
+              "WhenOpened": "2025-10-18T15:15:39.318Z",
+              "EditorCaption": ""
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "recorder.cpp",
+              "DocumentMoniker": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
+              "RelativeDocumentMoniker": "_recorder\\recorder.cpp",
+              "ToolTip": "D:\\english\\_recorder\\_recorder\\recorder.cpp",
+              "RelativeToolTip": "_recorder\\recorder.cpp",
+              "ViewState": "AQIAABgAAAAAAAAAAAAAAAIAAAAKAAAA",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.000677|",
+              "WhenOpened": "2025-10-18T15:16:03.334Z",
+              "EditorCaption": ""
             }
           ]
         }
